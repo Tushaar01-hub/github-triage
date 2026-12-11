@@ -42,6 +42,12 @@ interface GitHubLabelApi {
   description: string | null;
 }
 
+export interface IssueStateInfo {
+  number: number;
+  state: string;
+  isPullRequest: boolean;
+}
+
 interface GitHubIssueApi {
   number: number;
   title: string;
@@ -69,7 +75,11 @@ interface GitHubSearchApi {
  * Shared HTTP helper for GitHub REST API calls.
  * Always throws a human-readable Error on network, timeout, or HTTP failures.
  */
-async function githubFetch<T>(path: string): Promise<T> {
+async function githubFetch<T>(
+  path: string,
+  options: { method?: "GET" | "POST"; body?: unknown; requireAuth?: boolean } = {},
+): Promise<T> {
+  const method = options.method ?? "GET";
   const headers: Record<string, string> = {
     Accept: "application/vnd.github+json",
     "X-GitHub-Api-Version": "2022-11-28",
@@ -77,16 +87,27 @@ async function githubFetch<T>(path: string): Promise<T> {
   };
 
   const token = process.env.GITHUB_TOKEN?.trim();
+  if (options.requireAuth && !token) {
+    throw new Error("GITHUB_TOKEN is not set. A token is required to perform write actions.");
+  }
   if (token) {
     headers.Authorization = `Bearer ${token}`;
   }
 
+  const init: RequestInit = {
+    method,
+    headers,
+    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+  };
+
+  if (options.body !== undefined) {
+    headers["Content-Type"] = "application/json";
+    init.body = JSON.stringify(options.body);
+  }
+
   let response: Response;
   try {
-    response = await fetch(`${GITHUB_API_BASE}${path}`, {
-      headers,
-      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-    });
+    response = await fetch(`${GITHUB_API_BASE}${path}`, init);
   } catch (error) {
     if (error instanceof Error && error.name === "TimeoutError") {
       throw new Error(`GitHub API request timed out after ${REQUEST_TIMEOUT_MS / 1000}s (${path}).`);
@@ -239,4 +260,87 @@ export async function listRepoLabels(owner: string, repo: string): Promise<RepoL
     name: label.name,
     description: label.description,
   }));
+}
+
+/**
+ * Fetch lightweight issue state so write actions can verify the issue exists and is open.
+ */
+export async function getIssueState(
+  owner: string,
+  repo: string,
+  issueNumber: number,
+): Promise<IssueStateInfo> {
+  const path = `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/issues/${issueNumber}`;
+  const issue = await githubFetch<GitHubIssueApi>(path);
+
+  return {
+    number: issue.number,
+    state: issue.state,
+    isPullRequest: issue.pull_request !== undefined,
+  };
+}
+
+/**
+ * Apply a single existing label to a GitHub issue (requires GITHUB_TOKEN).
+ */
+export async function applyIssueLabel(
+  owner: string,
+  repo: string,
+  issueNumber: number,
+  label: string,
+): Promise<void> {
+  const path = `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/issues/${issueNumber}/labels`;
+  await githubFetch<unknown>(path, {
+    method: "POST",
+    body: { labels: [label] },
+    requireAuth: true,
+  });
+}
+
+/**
+ * Post a comment on a GitHub issue (requires GITHUB_TOKEN).
+ */
+export async function postIssueComment(
+  owner: string,
+  repo: string,
+  issueNumber: number,
+  body: string,
+): Promise<void> {
+  const path = `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/issues/${issueNumber}/comments`;
+  await githubFetch<unknown>(path, {
+    method: "POST",
+    body: { body },
+    requireAuth: true,
+  });
+}
+
+/**
+ * Paginate through an issue's comments to check whether any comment already contains `marker`.
+ * Used both before proposing comments and as a server-side idempotency check before posting.
+ */
+export async function issueHasCommentMarker(
+  owner: string,
+  repo: string,
+  issueNumber: number,
+  marker: string,
+): Promise<boolean> {
+  const perPage = 100;
+  const maxPages = 10;
+
+  for (let page = 1; page <= maxPages; page++) {
+    const path =
+      `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}` +
+      `/issues/${issueNumber}/comments?per_page=${perPage}&page=${page}`;
+    const comments = await githubFetch<GitHubCommentApi[]>(path);
+
+    if (comments.some((comment) => (comment.body ?? "").includes(marker))) {
+      return true;
+    }
+
+    if (comments.length < perPage) {
+      break;
+    }
+  }
+
+  return false;
 }
