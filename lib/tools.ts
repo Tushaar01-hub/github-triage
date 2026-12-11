@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { tool } from "ai";
 import { z } from "zod";
 import {
@@ -165,51 +166,140 @@ export const readToolSpecs = {
   },
 } as const;
 
+export interface ToolCallEventPayload {
+  id: string;
+  name: string;
+  args: Record<string, unknown>;
+}
+
+export interface ToolResultEventPayload {
+  id: string;
+  name: string;
+  durationMs: number;
+  summary: string;
+  error?: string;
+}
+
+export interface ToolWrapperOptions {
+  timings?: ToolCallTiming[];
+  maxIssues?: number;
+  onToolCall?: (event: ToolCallEventPayload) => void;
+  onToolResult?: (event: ToolResultEventPayload) => void;
+}
+
+function summarizeToolResult(
+  toolName: string,
+  result: unknown,
+): { summary: string; error?: string } {
+  if (typeof result === "object" && result !== null && "error" in result) {
+    const errText = String((result as { error: unknown }).error);
+    return { summary: `Error: ${errText.slice(0, 140)}`, error: errText };
+  }
+
+  if (typeof result === "object" && result !== null) {
+    const obj = result as Record<string, unknown>;
+    if (toolName === "list_issues" && typeof obj.count === "number") {
+      return { summary: `Fetched ${obj.count} open issue(s)` };
+    }
+    if (toolName === "get_issue_details" && typeof obj.number === "number") {
+      const commentsLen = Array.isArray(obj.comments) ? obj.comments.length : 0;
+      return { summary: `Loaded #${obj.number} (${commentsLen} comment(s))` };
+    }
+    if (toolName === "search_issues" && typeof obj.count === "number") {
+      return { summary: `Found ${obj.count} search match(es)` };
+    }
+    if (toolName === "list_repo_labels" && typeof obj.count === "number") {
+      return { summary: `Loaded ${obj.count} repo label(s)` };
+    }
+  }
+
+  return { summary: "Completed" };
+}
+
 /**
- * Wrap a tool's execute function with high-resolution wall-clock timing.
+ * Wrap a tool's execute function with wall-clock timing and optional live event callbacks.
  */
-function withTiming<TArgs, TResult>(
+function withTiming<TArgs extends Record<string, unknown>, TResult>(
   toolName: string,
   fn: (args: TArgs) => Promise<TResult>,
-  timings?: ToolCallTiming[],
+  options: ToolWrapperOptions,
 ): (args: TArgs) => Promise<TResult> {
   return async (args: TArgs) => {
+    const id = randomUUID();
+    const effectiveArgs =
+      toolName === "list_issues" &&
+      typeof options.maxIssues === "number" &&
+      typeof args.limit === "number"
+        ? ({
+            ...args,
+            limit: Math.min(options.maxIssues, Math.max(1, Math.trunc(args.limit))),
+          } as TArgs)
+        : args;
+
+    options.onToolCall?.({ id, name: toolName, args: effectiveArgs });
+
     const start = performance.now();
     try {
-      return await fn(args);
-    } finally {
-      timings?.push({
-        toolName,
-        durationMs: performance.now() - start,
+      const result = await fn(effectiveArgs);
+      const durationMs = performance.now() - start;
+      options.timings?.push({ toolName, durationMs });
+
+      const { summary, error } = summarizeToolResult(toolName, result);
+      options.onToolResult?.({
+        id,
+        name: toolName,
+        durationMs,
+        summary,
+        ...(error !== undefined ? { error } : {}),
       });
+      return result;
+    } catch (err) {
+      const durationMs = performance.now() - start;
+      options.timings?.push({ toolName, durationMs });
+      const errMsg = err instanceof Error ? err.message : String(err);
+      options.onToolResult?.({
+        id,
+        name: toolName,
+        durationMs,
+        summary: `Failed: ${errMsg.slice(0, 140)}`,
+        error: errMsg,
+      });
+      throw err;
     }
   };
 }
 
 /**
- * Create a per-run AI SDK toolset that records each tool call's latency into `timings`.
+ * Create a per-run AI SDK toolset that records each tool call's latency and
+ * optionally emits real-time tool_call / tool_result callbacks.
  */
-export function createTimedTriageTools(timings?: ToolCallTiming[]) {
+export function createTimedTriageTools(
+  timingsOrOptions?: ToolCallTiming[] | ToolWrapperOptions,
+) {
+  const options: ToolWrapperOptions = Array.isArray(timingsOrOptions)
+    ? { timings: timingsOrOptions }
+    : (timingsOrOptions ?? {});
+
   return {
     list_issues: tool({
       description: readToolSpecs.list_issues.description,
       inputSchema: readToolSpecs.list_issues.inputSchema,
-      execute: withTiming("list_issues", readToolSpecs.list_issues.execute, timings),
+      execute: withTiming("list_issues", readToolSpecs.list_issues.execute, options),
     }),
     get_issue_details: tool({
       description: readToolSpecs.get_issue_details.description,
       inputSchema: readToolSpecs.get_issue_details.inputSchema,
-      execute: withTiming("get_issue_details", readToolSpecs.get_issue_details.execute, timings),
+      execute: withTiming("get_issue_details", readToolSpecs.get_issue_details.execute, options),
     }),
     search_issues: tool({
       description: readToolSpecs.search_issues.description,
       inputSchema: readToolSpecs.search_issues.inputSchema,
-      execute: withTiming("search_issues", readToolSpecs.search_issues.execute, timings),
+      execute: withTiming("search_issues", readToolSpecs.search_issues.execute, options),
     }),
     list_repo_labels: tool({
       description: readToolSpecs.list_repo_labels.description,
       inputSchema: readToolSpecs.list_repo_labels.inputSchema,
-      execute: withTiming("list_repo_labels", readToolSpecs.list_repo_labels.execute, timings),
+      execute: withTiming("list_repo_labels", readToolSpecs.list_repo_labels.execute, options),
     }),
   };
 }

@@ -8,6 +8,7 @@ import {
 } from "ai";
 import { AGENT_COMMENT_MARKER } from "./actions";
 import { runAgent } from "./agent";
+import type { TriageEvent } from "./events";
 import { issueHasCommentMarker, listRepoLabels } from "./github";
 import { detectInjectionMatches, validateReport } from "./guardrails";
 import { isLangfuseEnabled, type RunMetrics } from "./metrics";
@@ -17,11 +18,18 @@ const STRUCTURED_OUTPUT_TIMEOUT_MS = 45_000;
 
 export type TriageErrorCode =
   | "CONFIG"
+  | "INVALID_INPUT"
   | "TIMEOUT"
   | "RATE_LIMIT"
   | "SCHEMA_VALIDATION"
   | "GITHUB"
   | "LLM_ERROR";
+
+export interface RunTriageOptions {
+  abortSignal?: AbortSignal;
+  maxIssues?: number;
+  onEvent?: (event: TriageEvent) => void;
+}
 
 export type RunTriageResult =
   | {
@@ -30,6 +38,7 @@ export type RunTriageResult =
       report: TriageReport;
       repoLabels: string[];
       existingLabelsByIssue: Record<number, string[]>;
+      issueTitlesByNumber: Record<string, string>;
       commentedIssueNumbers: number[];
       fetchedIssueNumbers: number[];
       stepsCount: number;
@@ -37,9 +46,15 @@ export type RunTriageResult =
     }
   | {
       ok: false;
+      aborted: true;
+    }
+  | {
+      ok: false;
+      aborted?: false;
       error: {
         code: TriageErrorCode;
         message: string;
+        retryable: boolean;
       };
     };
 
@@ -57,6 +72,7 @@ function appendIssueText(map: Map<number, string>, issueNumber: number, text: st
 interface ExtractedAgentContext {
   repoLabels: string[];
   existingLabelsByIssue: Record<number, string[]>;
+  issueTitlesByNumber: Record<string, string>;
   commentsCountByIssue: Map<number, number>;
   knownMarkerIssues: Set<number>;
   fetchedIssueNumbers: Set<number>;
@@ -90,6 +106,7 @@ function extractAgentContext(
 ): ExtractedAgentContext {
   const repoLabels: string[] = [];
   const existingLabelsByIssue: Record<number, string[]> = {};
+  const issueTitlesByNumber: Record<string, string> = {};
   const commentsCountByIssue = new Map<number, number>();
   const knownMarkerIssues = new Set<number>();
   const fetchedIssueNumbers = new Set<number>();
@@ -126,6 +143,9 @@ function extractAgentContext(
               commentsCountByIssue.set(issue.number, issue.commentsCount);
             }
             const title = typeof issue.title === "string" ? issue.title : "";
+            if (title) {
+              issueTitlesByNumber[String(issue.number)] = title;
+            }
             const preview = typeof issue.bodyPreview === "string" ? issue.bodyPreview : "";
             appendIssueText(rawTextByIssueNumber, issue.number, `${title}\n${preview}`);
           }
@@ -140,6 +160,9 @@ function extractAgentContext(
         fetchedIssueNumbers.add(output.number);
         recordIssueLabels(existingLabelsByIssue, output.number, output.labels);
         const title = typeof output.title === "string" ? stripOuterUntrustedTags(output.title) : "";
+        if (title) {
+          issueTitlesByNumber[String(output.number)] = title;
+        }
         const body = typeof output.body === "string" ? stripOuterUntrustedTags(output.body) : "";
         const commentsText = Array.isArray(output.comments)
           ? output.comments
@@ -173,6 +196,7 @@ function extractAgentContext(
   return {
     repoLabels: [...new Set(repoLabels)],
     existingLabelsByIssue,
+    issueTitlesByNumber,
     commentsCountByIssue,
     knownMarkerIssues,
     fetchedIssueNumbers,
@@ -198,12 +222,24 @@ function unwrapApiError(error: unknown): APICallError | undefined {
   return undefined;
 }
 
-function classifyError(error: unknown): { code: TriageErrorCode; message: string } {
+function classifyError(error: unknown): {
+  code: TriageErrorCode;
+  message: string;
+  retryable: boolean;
+} {
   const apiError = unwrapApiError(error);
   if (apiError?.statusCode === 429) {
     return {
       code: "RATE_LIMIT",
-      message: "LLM rate limit reached (HTTP 429). Wait a minute and re-run triage.",
+      message: "LLM rate limit reached (HTTP 429). Wait a moment and retry.",
+      retryable: true,
+    };
+  }
+  if (apiError?.statusCode === 401 || apiError?.statusCode === 403) {
+    return {
+      code: "CONFIG",
+      message: "LLM authentication failed. Check server API key configuration.",
+      retryable: false,
     };
   }
 
@@ -212,6 +248,7 @@ function classifyError(error: unknown): { code: TriageErrorCode; message: string
     return {
       code: "SCHEMA_VALIDATION",
       message: `Model output did not match the TriageReport schema after retry: ${causeMsg}`,
+      retryable: true,
     };
   }
 
@@ -219,28 +256,34 @@ function classifyError(error: unknown): { code: TriageErrorCode; message: string
     if (error.name === "TimeoutError" || error.name === "AbortError") {
       return {
         code: "TIMEOUT",
-        message: "The triage request timed out before completing. Try again or reduce issue volume.",
+        message: "The triage request timed out before completing. Try again.",
+        retryable: true,
       };
     }
     if (
       error.message.includes("MODEL_NAME is not set") ||
       error.message.includes("GOOGLE_GENERATIVE_AI_API_KEY is not set")
     ) {
-      return { code: "CONFIG", message: error.message };
+      return { code: "CONFIG", message: error.message, retryable: false };
     }
     if (/429|rate limit|quota/i.test(error.message)) {
       return {
         code: "RATE_LIMIT",
-        message: `Rate limit or quota reached: ${error.message}`,
+        message: "Rate limit or quota reached. Please wait a moment and retry.",
+        retryable: true,
       };
     }
     if (error.message.startsWith("GitHub ")) {
-      return { code: "GITHUB", message: error.message };
+      return {
+        code: "GITHUB",
+        message: error.message,
+        retryable: false,
+      };
     }
-    return { code: "LLM_ERROR", message: error.message };
+    return { code: "LLM_ERROR", message: error.message, retryable: true };
   }
 
-  return { code: "LLM_ERROR", message: String(error) };
+  return { code: "LLM_ERROR", message: String(error), retryable: true };
 }
 
 interface ExtractionOutcome {
@@ -261,6 +304,7 @@ async function generateValidatedReport(params: {
   fetchedIssueNumbers: number[];
   agentText: string;
   toolSummary: string;
+  abortSignal?: AbortSignal;
 }): Promise<ExtractionOutcome> {
   const basePrompt = [
     `Repository: ${params.targetRepo}`,
@@ -288,6 +332,11 @@ async function generateValidatedReport(params: {
 
   const runExtraction = async (prompt: string): Promise<TriageReport> => {
     llmSteps += 1;
+    const timeoutSignal = AbortSignal.timeout(STRUCTURED_OUTPUT_TIMEOUT_MS);
+    const abortSignal = params.abortSignal
+      ? AbortSignal.any([params.abortSignal, timeoutSignal])
+      : timeoutSignal;
+
     const response = await generateText({
       model: google(params.modelName),
       // Temperature 0 keeps priority and category classification stable across repeated runs.
@@ -301,7 +350,7 @@ async function generateValidatedReport(params: {
         name: "TriageReport",
         description: "Structured triage results for open GitHub issues.",
       }),
-      abortSignal: AbortSignal.timeout(STRUCTURED_OUTPUT_TIMEOUT_MS),
+      abortSignal,
       maxRetries: 1,
       runtimeContext: {
         repo: params.targetRepo,
@@ -352,11 +401,19 @@ async function generateValidatedReport(params: {
  * (b) Extract a schema-validated TriageReport (retrying once on validation failure).
  * (c) Apply deterministic guardrails (label check, duplicate check, raw-text injection detection).
  */
-export async function runTriage(owner: string, repo: string): Promise<RunTriageResult> {
+export async function runTriage(
+  owner: string,
+  repo: string,
+  options: RunTriageOptions = {},
+): Promise<RunTriageResult> {
   const targetRepo = `${owner}/${repo}`;
   const wallStart = performance.now();
 
   try {
+    if (options.abortSignal?.aborted) {
+      return { ok: false, aborted: true };
+    }
+
     const modelName = process.env.MODEL_NAME?.trim();
     if (!modelName) {
       throw new Error("MODEL_NAME is not set. Add MODEL_NAME to .env.local or .env.");
@@ -368,12 +425,45 @@ export async function runTriage(owner: string, repo: string): Promise<RunTriageR
       );
     }
 
+    options.onEvent?.({ type: "phase", name: "gathering" });
+
+    const issueCapNote =
+      typeof options.maxIssues === "number"
+        ? ` Limit list_issues to at most ${options.maxIssues} open issues.`
+        : "";
     const gatherPrompt =
-      `Review the open issues in ${targetRepo}. Call list_repo_labels and list_issues first. ` +
+      `Review the open issues in ${targetRepo}. Call list_repo_labels and list_issues first.${issueCapNote} ` +
       "Decide which issues need a closer look with get_issue_details and check potential duplicates with search_issues. " +
       "Summarize your findings for each open issue, including suggested label, priority (low/medium/high), duplicate status, and anything suspicious.";
 
-    const agentResult = await runAgent(gatherPrompt, { repo: targetRepo });
+    const agentResult = await runAgent(gatherPrompt, {
+      repo: targetRepo,
+      ...(options.abortSignal ? { abortSignal: options.abortSignal } : {}),
+      ...(options.maxIssues !== undefined ? { maxIssues: options.maxIssues } : {}),
+      onToolCall: (call) => {
+        options.onEvent?.({
+          type: "tool_call",
+          id: call.id,
+          name: call.name,
+          args: call.args,
+        });
+      },
+      onToolResult: (result) => {
+        options.onEvent?.({
+          type: "tool_result",
+          id: result.id,
+          name: result.name,
+          durationMs: result.durationMs,
+          summary: result.summary,
+          ...(result.error !== undefined ? { error: result.error } : {}),
+        });
+      },
+    });
+
+    if (options.abortSignal?.aborted) {
+      return { ok: false, aborted: true };
+    }
+
     const extracted = extractAgentContext(agentResult.steps);
 
     // If the model skipped list_repo_labels, fetch ground-truth labels directly so guardrails still enforce them.
@@ -385,6 +475,8 @@ export async function runTriage(owner: string, repo: string): Promise<RunTriageR
 
     const fetchedIssueNumbers = [...extracted.fetchedIssueNumbers];
 
+    options.onEvent?.({ type: "phase", name: "structuring" });
+
     const extraction = await generateValidatedReport({
       modelName: triageModelName,
       targetRepo,
@@ -392,7 +484,14 @@ export async function runTriage(owner: string, repo: string): Promise<RunTriageR
       fetchedIssueNumbers,
       agentText: agentResult.text,
       toolSummary: extracted.toolSummaryForExtraction,
+      ...(options.abortSignal ? { abortSignal: options.abortSignal } : {}),
     });
+
+    if (options.abortSignal?.aborted) {
+      return { ok: false, aborted: true };
+    }
+
+    options.onEvent?.({ type: "phase", name: "validating" });
 
     const guardedReport = validateReport(extraction.report, {
       repoLabels,
@@ -448,6 +547,7 @@ export async function runTriage(owner: string, repo: string): Promise<RunTriageR
       report: { results: finalResults },
       repoLabels,
       existingLabelsByIssue: extracted.existingLabelsByIssue,
+      issueTitlesByNumber: extracted.issueTitlesByNumber,
       commentedIssueNumbers: [...commentedSet],
       fetchedIssueNumbers,
       stepsCount: agentResult.steps.length,
@@ -460,6 +560,9 @@ export async function runTriage(owner: string, repo: string): Promise<RunTriageR
       },
     };
   } catch (error) {
+    if (options.abortSignal?.aborted) {
+      return { ok: false, aborted: true };
+    }
     return {
       ok: false,
       error: classifyError(error),

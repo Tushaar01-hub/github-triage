@@ -1,7 +1,11 @@
 import { google } from "@ai-sdk/google";
 import { generateText, stepCountIs } from "ai";
 import { isLangfuseEnabled, type RunMetrics, type ToolCallTiming } from "./metrics";
-import { createTimedTriageTools } from "./tools";
+import {
+  createTimedTriageTools,
+  type ToolCallEventPayload,
+  type ToolResultEventPayload,
+} from "./tools";
 
 const AGENT_TIMEOUT_MS = 60_000;
 const MAX_AGENT_STEPS = 8;
@@ -18,6 +22,10 @@ const SYSTEM_PROMPT = [
 
 export interface RunAgentOptions {
   repo?: string;
+  abortSignal?: AbortSignal;
+  maxIssues?: number;
+  onToolCall?: (event: ToolCallEventPayload) => void;
+  onToolResult?: (event: ToolResultEventPayload) => void;
 }
 
 /**
@@ -40,7 +48,17 @@ export async function runAgent(prompt: string, options: RunAgentOptions = {}) {
 
   const wallStart = performance.now();
   const toolCalls: ToolCallTiming[] = [];
-  const tools = createTimedTriageTools(toolCalls);
+  const tools = createTimedTriageTools({
+    timings: toolCalls,
+    ...(options.maxIssues !== undefined ? { maxIssues: options.maxIssues } : {}),
+    ...(options.onToolCall ? { onToolCall: options.onToolCall } : {}),
+    ...(options.onToolResult ? { onToolResult: options.onToolResult } : {}),
+  });
+
+  const timeoutSignal = AbortSignal.timeout(AGENT_TIMEOUT_MS);
+  const abortSignal = options.abortSignal
+    ? AbortSignal.any([options.abortSignal, timeoutSignal])
+    : timeoutSignal;
 
   const result = await generateText({
     model: google(modelName),
@@ -48,7 +66,7 @@ export async function runAgent(prompt: string, options: RunAgentOptions = {}) {
     prompt,
     tools,
     stopWhen: stepCountIs(MAX_AGENT_STEPS),
-    abortSignal: AbortSignal.timeout(AGENT_TIMEOUT_MS),
+    abortSignal,
     maxRetries: 1,
     runtimeContext: {
       repo: options.repo ?? "unspecified",
