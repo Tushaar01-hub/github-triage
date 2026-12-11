@@ -6,11 +6,11 @@ import {
   Output,
   RetryError,
 } from "ai";
-import { AGENT_COMMENT_MARKER } from "./actions.js";
-import { runAgent } from "./agent.js";
-import { issueHasCommentMarker, listRepoLabels } from "./github.js";
-import { detectInjectionMatches, validateReport } from "./guardrails.js";
-import { TriageReportSchema, type TriageReport } from "./schemas.js";
+import { AGENT_COMMENT_MARKER } from "./actions";
+import { runAgent } from "./agent";
+import { issueHasCommentMarker, listRepoLabels } from "./github";
+import { detectInjectionMatches, validateReport } from "./guardrails";
+import { TriageReportSchema, type TriageReport } from "./schemas";
 
 const STRUCTURED_OUTPUT_TIMEOUT_MS = 45_000;
 

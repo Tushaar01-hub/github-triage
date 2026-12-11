@@ -4,13 +4,13 @@ import {
   issueHasCommentMarker,
   listRepoLabels,
   postIssueComment,
-} from "./github.js";
-import { FALLBACK_CATEGORY, replyAddsValue, sanitizeDraftReply } from "./guardrails.js";
+} from "./github";
+import { FALLBACK_CATEGORY, replyAddsValue, sanitizeDraftReply } from "./guardrails";
 import {
   ProposedActionSchema,
   type ProposedAction,
   type TriageReport,
-} from "./schemas.js";
+} from "./schemas";
 
 export const AGENT_COMMENT_MARKER =
   "Drafted by the triage agent, approved by a maintainer.";

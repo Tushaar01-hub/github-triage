@@ -1,5 +1,5 @@
 import { config as loadEnv } from "dotenv";
-import { runAgent } from "../lib/agent.js";
+import { runAgent } from "../lib/agent";
 
 // Load .env.local first (matching Next.js precedence), then fall back to .env.
 loadEnv({ path: ".env.local" });

@@ -1,4 +1,4 @@
-import { PrioritySchema, type TriageReport, type TriageResult } from "./schemas.js";
+import { PrioritySchema, type TriageReport, type TriageResult } from "./schemas";
 
 export const FALLBACK_CATEGORY = "needs-human-review";
 export const SAFE_ACKNOWLEDGEMENT_REPLY =

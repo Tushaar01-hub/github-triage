@@ -1,6 +1,6 @@
 import { generateText, stepCountIs } from "ai";
 import { google } from "@ai-sdk/google";
-import { triageTools } from "./tools.js";
+import { triageTools } from "./tools";
 
 const AGENT_TIMEOUT_MS = 60_000;
 const MAX_AGENT_STEPS = 8;

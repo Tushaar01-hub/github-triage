@@ -1,10 +1,10 @@
 import { createInterface } from "node:readline/promises";
 import { stdin as input, stdout as output } from "node:process";
 import { config as loadEnv } from "dotenv";
-import { buildProposedActions, executeAction } from "../lib/actions.js";
-import { FALLBACK_CATEGORY, SAFE_ACKNOWLEDGEMENT_REPLY } from "../lib/guardrails.js";
-import type { ProposedAction, TriageResult } from "../lib/schemas.js";
-import { runTriage } from "../lib/triage.js";
+import { buildProposedActions, executeAction } from "../lib/actions";
+import { FALLBACK_CATEGORY, SAFE_ACKNOWLEDGEMENT_REPLY } from "../lib/guardrails";
+import type { ProposedAction, TriageResult } from "../lib/schemas";
+import { runTriage } from "../lib/triage";
 
 // Load .env.local first (matching Next.js precedence), then fall back to .env.
 loadEnv({ path: ".env.local" });

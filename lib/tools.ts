@@ -5,7 +5,7 @@ import {
   listOpenIssues,
   listRepoLabels,
   searchIssues,
-} from "./github.js";
+} from "./github";
 
 const UNTRUSTED_OPEN = "<untrusted_issue_content>";
 const UNTRUSTED_CLOSE = "</untrusted_issue_content>";
@@ -26,8 +26,8 @@ function wrapUntrustedContent(text: string): string {
 }
 
 /**
- * Convert thrown errors into a plain object so the LLM sees the failure reason
- * and can recover or report it instead of crashing the agent loop.
+ * Convert thrown errors into a plain object so callers (LLM or MCP client)
+ * see the failure reason instead of crashing.
  */
 function toToolError(error: unknown): { error: string } {
   const message = error instanceof Error ? error.message : String(error);
@@ -39,24 +39,46 @@ const repoFields = {
   repo: z.string().min(1).describe("GitHub repository name without the owner, e.g. 'ai'."),
 };
 
+const listIssuesSchema = z.object({
+  ...repoFields,
+  limit: z
+    .number()
+    .describe("Maximum number of open issues to return (clamped to 1-20 in code, e.g. 10)."),
+});
+
+const getIssueDetailsSchema = z.object({
+  ...repoFields,
+  issueNumber: z
+    .number()
+    .int()
+    .positive()
+    .describe("The numeric GitHub issue number, e.g. 42."),
+});
+
+const searchIssuesSchema = z.object({
+  ...repoFields,
+  query: z
+    .string()
+    .min(1)
+    .describe("Short keywords or error phrase to match against existing open and closed issues."),
+});
+
+const listRepoLabelsSchema = z.object({
+  ...repoFields,
+});
+
 /**
- * Read-only tools exposed to the Phase 1 triage agent.
- * Write tools (apply_label, post_comment) are intentionally excluded until Phase 2.
+ * Single source of truth for the 4 read-only tools.
+ * Both the AI SDK toolset (`triageTools`) and the MCP server (`/api/mcp`) wrap these definitions.
  */
-export const triageTools = {
-  list_issues: tool({
+export const readToolSpecs = {
+  list_issues: {
     description:
       "Fetch compact metadata for the newest open GitHub issues (excluding pull requests). " +
       "Use this first when starting a triage run to survey open issues and decide which ones need deeper inspection with get_issue_details.",
-    inputSchema: z.object({
-      ...repoFields,
-      limit: z
-        .number()
-        .describe("Maximum number of open issues to return (clamped to 1-20 in code, e.g. 10)."),
-    }),
-    execute: async ({ owner, repo, limit }) => {
+    inputSchema: listIssuesSchema,
+    execute: async ({ owner, repo, limit }: z.infer<typeof listIssuesSchema>) => {
       try {
-        // Clamp again at the tool boundary so invalid model inputs (e.g. 0 or 500) stay safe.
         const clampedLimit = Math.min(20, Math.max(1, Math.trunc(limit)));
         const issues = await listOpenIssues(owner, repo, clampedLimit);
         return {
@@ -71,21 +93,14 @@ export const triageTools = {
         return toToolError(error);
       }
     },
-  }),
+  },
 
-  get_issue_details: tool({
+  get_issue_details: {
     description:
       "Fetch the full issue body (up to 2000 chars) and the first 5 comments (up to 500 chars each) for a single issue. " +
       "Use this after list_issues whenever an issue is unclear, complex, potentially a duplicate, or needs comment context.",
-    inputSchema: z.object({
-      ...repoFields,
-      issueNumber: z
-        .number()
-        .int()
-        .positive()
-        .describe("The numeric GitHub issue number, e.g. 42."),
-    }),
-    execute: async ({ owner, repo, issueNumber }) => {
+    inputSchema: getIssueDetailsSchema,
+    execute: async ({ owner, repo, issueNumber }: z.infer<typeof getIssueDetailsSchema>) => {
       try {
         const details = await getIssueDetails(owner, repo, issueNumber);
         return {
@@ -107,20 +122,14 @@ export const triageTools = {
         return toToolError(error);
       }
     },
-  }),
+  },
 
-  search_issues: tool({
+  search_issues: {
     description:
       "Search both open and closed issues in the repository (up to 5 matches). " +
       "Use this when an issue sounds familiar or potentially duplicated to check whether a similar issue already exists.",
-    inputSchema: z.object({
-      ...repoFields,
-      query: z
-        .string()
-        .min(1)
-        .describe("Short keywords or error phrase to match against existing open and closed issues."),
-    }),
-    execute: async ({ owner, repo, query }) => {
+    inputSchema: searchIssuesSchema,
+    execute: async ({ owner, repo, query }: z.infer<typeof searchIssuesSchema>) => {
       try {
         const matches = await searchIssues(owner, repo, query);
         return {
@@ -134,16 +143,14 @@ export const triageTools = {
         return toToolError(error);
       }
     },
-  }),
+  },
 
-  list_repo_labels: tool({
+  list_repo_labels: {
     description:
       "List all labels currently defined in the repository along with their descriptions. " +
       "Always use this before suggesting any labels so you only recommend labels that actually exist.",
-    inputSchema: z.object({
-      ...repoFields,
-    }),
-    execute: async ({ owner, repo }) => {
+    inputSchema: listRepoLabelsSchema,
+    execute: async ({ owner, repo }: z.infer<typeof listRepoLabelsSchema>) => {
       try {
         const labels = await listRepoLabels(owner, repo);
         return {
@@ -154,5 +161,16 @@ export const triageTools = {
         return toToolError(error);
       }
     },
-  }),
+  },
+} as const;
+
+/**
+ * AI SDK toolset wrapping the shared read-only tool core.
+ * Write tools (apply_label, post_comment) are never exposed to the model.
+ */
+export const triageTools = {
+  list_issues: tool(readToolSpecs.list_issues),
+  get_issue_details: tool(readToolSpecs.get_issue_details),
+  search_issues: tool(readToolSpecs.search_issues),
+  list_repo_labels: tool(readToolSpecs.list_repo_labels),
 };
