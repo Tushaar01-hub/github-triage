@@ -1,8 +1,10 @@
 import { createInterface } from "node:readline/promises";
 import { stdin as input, stdout as output } from "node:process";
 import { config as loadEnv } from "dotenv";
+import { initTelemetry, shutdownTelemetry } from "../instrumentation";
 import { buildProposedActions, executeAction } from "../lib/actions";
 import { FALLBACK_CATEGORY, SAFE_ACKNOWLEDGEMENT_REPLY } from "../lib/guardrails";
+import { printRunSummary } from "../lib/metrics";
 import type { ProposedAction, TriageResult } from "../lib/schemas";
 import { runTriage } from "../lib/triage";
 
@@ -117,30 +119,36 @@ async function promptAndExecute(actions: ProposedAction[], targetRepo: string): 
 }
 
 async function main(): Promise<void> {
-  const { owner, repo, slug } = resolveRepo();
+  initTelemetry();
+  try {
+    const { owner, repo, slug } = resolveRepo();
 
-  const agentModel = process.env.MODEL_NAME?.trim() || "(unset)";
-  const triageModel = process.env.TRIAGE_MODEL_NAME?.trim() || agentModel;
-  console.log(`Target repo: ${slug}`);
-  console.log(`Agent model: ${agentModel} | Triage model: ${triageModel}`);
-  console.log("Running triage pipeline (read-only agent + structured output + guardrails)...");
+    const agentModel = process.env.MODEL_NAME?.trim() || "(unset)";
+    const triageModel = process.env.TRIAGE_MODEL_NAME?.trim() || agentModel;
+    console.log(`Target repo: ${slug}`);
+    console.log(`Agent model: ${agentModel} | Triage model: ${triageModel}`);
+    console.log("Running triage pipeline (read-only agent + structured output + guardrails)...");
 
-  const triage = await runTriage(owner, repo);
-  if (!triage.ok) {
-    console.error(`\n[Triage Failed - ${triage.error.code}] ${triage.error.message}`);
-    process.exitCode = 1;
-    return;
+    const triage = await runTriage(owner, repo);
+    if (!triage.ok) {
+      console.error(`\n[Triage Failed - ${triage.error.code}] ${triage.error.message}`);
+      process.exitCode = 1;
+      return;
+    }
+
+    console.log(`Completed agent gathering in ${triage.stepsCount} step(s).`);
+    printSummary(triage.report.results, triage.commentedIssueNumbers);
+
+    const proposedActions = buildProposedActions(triage.report, {
+      repoLabels: triage.repoLabels,
+      existingLabelsByIssue: triage.existingLabelsByIssue,
+      commentedIssueNumbers: triage.commentedIssueNumbers,
+    });
+    await promptAndExecute(proposedActions, slug);
+    printRunSummary(triage.metrics);
+  } finally {
+    await shutdownTelemetry();
   }
-
-  console.log(`Completed agent gathering in ${triage.stepsCount} step(s).`);
-  printSummary(triage.report.results, triage.commentedIssueNumbers);
-
-  const proposedActions = buildProposedActions(triage.report, {
-    repoLabels: triage.repoLabels,
-    existingLabelsByIssue: triage.existingLabelsByIssue,
-    commentedIssueNumbers: triage.commentedIssueNumbers,
-  });
-  await promptAndExecute(proposedActions, slug);
 }
 
 main().catch((error) => {

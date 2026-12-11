@@ -6,6 +6,7 @@ import {
   listRepoLabels,
   searchIssues,
 } from "./github";
+import type { ToolCallTiming } from "./metrics";
 
 const UNTRUSTED_OPEN = "<untrusted_issue_content>";
 const UNTRUSTED_CLOSE = "</untrusted_issue_content>";
@@ -165,12 +166,56 @@ export const readToolSpecs = {
 } as const;
 
 /**
+ * Wrap a tool's execute function with high-resolution wall-clock timing.
+ */
+function withTiming<TArgs, TResult>(
+  toolName: string,
+  fn: (args: TArgs) => Promise<TResult>,
+  timings?: ToolCallTiming[],
+): (args: TArgs) => Promise<TResult> {
+  return async (args: TArgs) => {
+    const start = performance.now();
+    try {
+      return await fn(args);
+    } finally {
+      timings?.push({
+        toolName,
+        durationMs: performance.now() - start,
+      });
+    }
+  };
+}
+
+/**
+ * Create a per-run AI SDK toolset that records each tool call's latency into `timings`.
+ */
+export function createTimedTriageTools(timings?: ToolCallTiming[]) {
+  return {
+    list_issues: tool({
+      description: readToolSpecs.list_issues.description,
+      inputSchema: readToolSpecs.list_issues.inputSchema,
+      execute: withTiming("list_issues", readToolSpecs.list_issues.execute, timings),
+    }),
+    get_issue_details: tool({
+      description: readToolSpecs.get_issue_details.description,
+      inputSchema: readToolSpecs.get_issue_details.inputSchema,
+      execute: withTiming("get_issue_details", readToolSpecs.get_issue_details.execute, timings),
+    }),
+    search_issues: tool({
+      description: readToolSpecs.search_issues.description,
+      inputSchema: readToolSpecs.search_issues.inputSchema,
+      execute: withTiming("search_issues", readToolSpecs.search_issues.execute, timings),
+    }),
+    list_repo_labels: tool({
+      description: readToolSpecs.list_repo_labels.description,
+      inputSchema: readToolSpecs.list_repo_labels.inputSchema,
+      execute: withTiming("list_repo_labels", readToolSpecs.list_repo_labels.execute, timings),
+    }),
+  };
+}
+
+/**
  * AI SDK toolset wrapping the shared read-only tool core.
  * Write tools (apply_label, post_comment) are never exposed to the model.
  */
-export const triageTools = {
-  list_issues: tool(readToolSpecs.list_issues),
-  get_issue_details: tool(readToolSpecs.get_issue_details),
-  search_issues: tool(readToolSpecs.search_issues),
-  list_repo_labels: tool(readToolSpecs.list_repo_labels),
-};
+export const triageTools = createTimedTriageTools();

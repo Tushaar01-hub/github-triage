@@ -62,3 +62,52 @@ This log records key engineering decisions for the GitHub Issue Triage Agent, al
 - **Trade-offs:**
   - *Pros:* Lets us switch models across environments (e.g., a faster/cheaper free-tier model locally vs. a stronger model in production or when Google deprecates a preview tag) with a single `.env` change and zero code edits.
   - *Cons:* Requires `MODEL_NAME` to be documented in `.env.example` and checked at startup with a clear error message when unset.
+
+---
+
+## 6. Model Routing via Optional `TRIAGE_MODEL_NAME`
+
+- **Decision:** Keep `MODEL_NAME` for the multi-step tool-calling loop (`runAgent`), and add an optional `TRIAGE_MODEL_NAME` (defaulting to `MODEL_NAME`) used exclusively for the final structured-output and reply-drafting step (`generateValidatedReport`).
+- **Alternatives considered:**
+  1. Using a single model for both tool gathering and structured drafting.
+  2. Hardcoding a separate lightweight model for tool calling.
+- **Trade-offs:**
+  - *Pros:* Allows pairing a fast/cheap model for multi-step tool calls with a stronger or more instruction-faithful model for final JSON drafting (or vice versa), with zero code changes.
+  - *Cons:* Two environment variables to configure when tuning models separately (mitigated by defaulting `TRIAGE_MODEL_NAME` to `MODEL_NAME`).
+
+---
+
+## 7. HTTP MCP Server (`/api/mcp` via `mcp-handler`) Instead of `stdio`
+
+- **Decision:** Expose the four read-only tools over Streamable HTTP at `app/api/mcp/route.ts` using Vercel's `mcp-handler` (`basePath: "/api"`, `disableSse: true`) rather than a `stdio` MCP server.
+- **Alternatives considered:**
+  1. A local `stdio` MCP server spawned as a child process.
+  2. Wiring raw `@modelcontextprotocol/sdk` `WebStandardStreamableHTTPServerTransport` manually inside Next.js Route Handlers.
+- **Trade-offs:**
+  - *Pros:* `stdio` cannot run on Vercel serverless deployments, whereas `mcp-handler` with `disableSse: true` runs statelessly over standard `POST /api/mcp` requests without Redis or persistent sockets, while sharing `readToolSpecs` with the in-process agent.
+  - *Cons:* Slightly more transport overhead than `stdio` for purely local IDE usage, and stateless mode disables server-initiated SSE pushes.
+
+---
+
+## 8. Read-Only MCP Tools + Bearer Auth (`MCP_API_KEY`)
+
+- **Decision:** Expose only `list_issues`, `get_issue_details`, `search_issues`, and `list_repo_labels` on `/api/mcp` (omitting `apply_label` and `post_comment`), and require `Authorization: Bearer <MCP_API_KEY>` checked with SHA-256 `timingSafeEqual` (failing closed with `401` if unset).
+- **Alternatives considered:**
+  1. Exposing write tools over MCP with per-call approval tokens.
+  2. Leaving `/api/mcp` unauthenticated for local testing.
+- **Trade-offs:**
+  - *Pros:* Enforces least privilege so external MCP clients cannot mutate repositories or burn GitHub API quota anonymously once deployed to Vercel.
+  - *Cons:* Callers must supply `MCP_API_KEY` in headers; write operations remain exclusively inside the human-approved app workflow.
+
+---
+
+## 9. Langfuse via OpenTelemetry (`ai@7` `registerTelemetry`) + Local Console Metrics
+
+- **Decision:** Initialize `NodeSDK` with `LangfuseSpanProcessor` and `registerTelemetry(new LangfuseVercelAiSdkIntegration())` in `instrumentation.ts` (skipping silently if `LANGFUSE_*` keys are unset, flushing via `shutdownTelemetry()` in CLI scripts), and independently record local per-tool latencies, LLM steps, tokens, and wall time in `lib/metrics.ts`.
+- **Alternatives considered:**
+  1. Using legacy `experimental_telemetry` from AI SDK ≤v6 (marked `@deprecated` in `ai@7.1.4`).
+  2. Relying only on Langfuse with no local console summary.
+- **Trade-offs:**
+  - *Pros:* Uses the non-deprecated `ai@7` telemetry API, avoids external dependencies when `LANGFUSE_*` env vars are absent, ensures short-lived CLI scripts flush spans before exit, and gives instant terminal latency/token visibility.
+  - *Cons:* `NodeSDK` runs only in the Node.js runtime (skipped on Edge), and external Langfuse traces include prompt/issue text unless masked or disabled.
+
