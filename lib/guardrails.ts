@@ -245,5 +245,20 @@ export function validateReport(
     };
   });
 
-  return { results: normalizedResults };
+  // Never allow two issues to point to each other as mutual duplicates; keep the lower-numbered one primary.
+  const duplicateTargetByIssue = new Map<number, number | null>(
+    normalizedResults.map((item) => [item.issueNumber, item.duplicateOf]),
+  );
+  const brokenCycleResults = normalizedResults.map((item) => {
+    if (item.duplicateOf === null) {
+      return item;
+    }
+    const reverseTarget = duplicateTargetByIssue.get(item.duplicateOf);
+    if (reverseTarget === item.issueNumber && item.issueNumber < item.duplicateOf) {
+      return { ...item, duplicateOf: null };
+    }
+    return item;
+  });
+
+  return { results: brokenCycleResults };
 }

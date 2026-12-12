@@ -171,4 +171,17 @@ This log records key engineering decisions for the GitHub Issue Triage Agent, al
   - *Pros:* Zero extra infrastructure or external dependencies while protecting the Gemini/GitHub quotas against accidental bursts or double-clicks.
   - *Cons:* In-memory state resets on serverless cold starts and is not shared across separate serverless instances (for strict multi-instance enforcement, replace `lib/rate-limit.ts` with Redis/KV later).
 
+---
+
+## 15. Code-Generated Duplicate Candidates + LLM Judgment vs. Relying on `search_issues`
+
+- **Decision:** Keep `search_issues` available to the agent, and add a deterministic token-set Jaccard pre-filter (`findDuplicateCandidates` in `lib/duplicates.ts`, threshold `0.2`, max `3` candidates per issue) over gathered issue titles/bodies that feeds numeric candidate pairs into the structuring prompt so the LLM verifies whether they describe the same underlying problem (plus a deterministic mutual-duplicate cycle breaker in `validateReport`).
+- **Alternatives considered:**
+  1. **Prompt-only / `search_issues`-only:** Relying on the agent to decide when to call `search_issues` for every issue.
+  2. **Embeddings / vector similarity:** Generating embeddings for every issue and computing cosine similarity.
+- **Trade-offs:**
+  - *Pros:* Zero extra API calls, zero embedding model cost/latency, 100% deterministic recall of overlapping keywords (like #8 and #1) even when the model skips `search_issues`, while still letting the LLM filter out false positives.
+  - *Cons:* Lexical Jaccard similarity can miss synonyms with zero shared words (where embeddings excel) and only compares issues gathered in the current run (`search_issues` remains available for older closed issues).
+
+
 

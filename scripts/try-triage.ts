@@ -2,6 +2,7 @@ import { createInterface } from "node:readline/promises";
 import { stdin as input, stdout as output } from "node:process";
 import { config as loadEnv } from "dotenv";
 import { initTelemetry, shutdownTelemetry } from "../instrumentation";
+import type { DuplicateCandidate } from "../lib/duplicates";
 import { buildProposedActions, executeAction } from "../lib/actions";
 import { FALLBACK_CATEGORY, SAFE_ACKNOWLEDGEMENT_REPLY } from "../lib/guardrails";
 import { printRunSummary } from "../lib/metrics";
@@ -31,8 +32,17 @@ function resolveRepo(): { owner: string; repo: string; slug: string } {
   return { owner: match[1], repo: match[2], slug };
 }
 
-function printSummary(results: TriageResult[], commentedIssueNumbers: number[]): void {
+function printSummary(
+  results: TriageResult[],
+  commentedIssueNumbers: number[],
+  duplicateCandidates: DuplicateCandidate[],
+): void {
   const commentedSet = new Set(commentedIssueNumbers);
+  const candidatesLine =
+    duplicateCandidates.length > 0
+      ? duplicateCandidates.map((c) => `#${c.a} ~ #${c.b} (score ${c.score.toFixed(2)})`).join(", ")
+      : "(none)";
+  console.log(`\nDuplicate candidates: ${candidatesLine}`);
   console.log(`\n=== Triage Summary (${results.length} issues) ===`);
   if (results.length === 0) {
     console.log("No open issues were triaged.");
@@ -131,13 +141,21 @@ async function main(): Promise<void> {
 
     const triage = await runTriage(owner, repo);
     if (!triage.ok) {
-      console.error(`\n[Triage Failed - ${triage.error.code}] ${triage.error.message}`);
+      if ("aborted" in triage && triage.aborted) {
+        console.error("\n[Triage Aborted] Run was cancelled.");
+      } else {
+        console.error(`\n[Triage Failed - ${triage.error.code}] ${triage.error.message}`);
+      }
       process.exitCode = 1;
       return;
     }
 
     console.log(`Completed agent gathering in ${triage.stepsCount} step(s).`);
-    printSummary(triage.report.results, triage.commentedIssueNumbers);
+    printSummary(
+      triage.report.results,
+      triage.commentedIssueNumbers,
+      triage.duplicateCandidates,
+    );
 
     const proposedActions = buildProposedActions(triage.report, {
       repoLabels: triage.repoLabels,
