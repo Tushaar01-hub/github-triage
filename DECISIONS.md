@@ -111,3 +111,64 @@ This log records key engineering decisions for the GitHub Issue Triage Agent, al
   - *Pros:* Uses the non-deprecated `ai@7` telemetry API, avoids external dependencies when `LANGFUSE_*` env vars are absent, ensures short-lived CLI scripts flush spans before exit, and gives instant terminal latency/token visibility.
   - *Cons:* `NodeSDK` runs only in the Node.js runtime (skipped on Edge), and external Langfuse traces include prompt/issue text unless masked or disabled.
 
+---
+
+## 10. Custom NDJSON Event Stream vs. `useChat`
+
+- **Decision:** Stream a Zod-validated NDJSON event protocol (`TriageEvent` in `lib/events.ts`) from `POST /api/triage` and consume it with `fetch` + `ReadableStream` + `TextDecoder` in `TriageDashboard`, rather than using the AI SDK's `useChat` hook.
+- **Alternatives considered:**
+  1. Using `useChat` with `createUIMessageStream` / tool-approval chat messages.
+  2. Returning a single non-streaming JSON response after all LLM steps complete.
+- **Trade-offs:**
+  - *Pros:* Our workflow is a structured pipeline (phases, live tool timeline, issue cards, per-action approvals, metrics) rather than a multi-turn conversation; NDJSON keeps client parsing explicit, strictly schema-validated, and decoupled from chat message formats.
+  - *Cons:* Requires ~40 lines of `ReadableStream` line-buffering and `useReducer` handling in the UI instead of using a prebuilt chat hook.
+
+---
+
+## 11. Server-Owned Prompts (Browser Sends Only `{ owner, repo }`)
+
+- **Decision:** Accept only `{ owner, repo }` (strictly regex-validated) from the browser; keep the system prompt, task prompt, issue-count cap (`10`), and tool definitions exclusively on the server.
+- **Alternatives considered:**
+  1. Accepting a free-form `prompt` or `messages[]` array from the client.
+  2. Allowing the browser to configure `maxSteps` or tool selection.
+- **Trade-offs:**
+  - *Pros:* Prevents users from injecting arbitrary instructions to repurpose the deployed app as a generic chatbot or override untrusted-content guardrails.
+  - *Cons:* Users cannot customize triage criteria from the UI without adding explicit, validated options on the server.
+
+---
+
+## 12. Signed Stateless Actions (HMAC-SHA256 + 30-Minute Expiry)
+
+- **Decision:** Sign each proposed action server-side with HMAC-SHA256 over canonical JSON of `{ action, repo, expiresAt }` (`ACTION_SIGNING_SECRET`, 30-minute TTL) and verify the signature in constant time on `POST /api/actions/execute` before calling `executeAction`.
+- **Alternatives considered:**
+  1. Storing pending actions in a server-side database or Redis store keyed by action ID.
+  2. Trusting unsigned `{ action }` payloads sent back from the browser.
+- **Trade-offs:**
+  - *Pros:* Remains 100% stateless on Vercel serverless without adding a database, while preventing a client from tampering with issue numbers, labels, or comment bodies—and still pairing with server-side `executeAction` re-validation (open issue, existing label, idempotency marker).
+  - *Cons:* A signed token remains valid until its 30-minute expiry if `ACTION_SIGNING_SECRET` is not rotated (mitigated by `executeAction`'s live GitHub checks and idempotency marker).
+
+---
+
+## 13. Read-Only Mode for Non-Allowed Repositories
+
+- **Decision:** Set `writeEnabled = (repo === WRITE_ALLOWED_REPO)` in `/api/triage`; for any other repository, send `actions: []` and render a read-only notice in the UI while still running full read-only triage.
+- **Alternatives considered:**
+  1. Letting visitors attempt writes on arbitrary repos and fail with GitHub `403` errors.
+  2. Asking visitors to paste their own GitHub PAT into the browser.
+- **Trade-offs:**
+  - *Pros:* Reviewers testing the live deployed link on external public repos get a clean, working triage experience without confusing permission errors or risky credential handling, while sandbox writes work end-to-end on `WRITE_ALLOWED_REPO`.
+  - *Cons:* Live write approvals can only execute on the configured sandbox repository.
+
+---
+
+## 14. Best-Effort In-Memory Per-IP Rate Limiting
+
+- **Decision:** Guard `POST /api/triage` with an in-memory sliding window (`5` runs per `10` minutes per client IP) in `lib/rate-limit.ts`, returning a friendly retryable NDJSON `error` event (`HTTP 429`).
+- **Alternatives considered:**
+  1. Adding Redis / Upstash rate limiting.
+  2. Having no rate limit on `/api/triage`.
+- **Trade-offs:**
+  - *Pros:* Zero extra infrastructure or external dependencies while protecting the Gemini/GitHub quotas against accidental bursts or double-clicks.
+  - *Cons:* In-memory state resets on serverless cold starts and is not shared across separate serverless instances (for strict multi-instance enforcement, replace `lib/rate-limit.ts` with Redis/KV later).
+
+
