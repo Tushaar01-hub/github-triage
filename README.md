@@ -2,7 +2,7 @@
 
 A full-stack AI agent that triages open GitHub issues using read-only investigation tools, deterministic guardrails, and human-approved writes.
 
-- **Live Demo:** `<LIVE_DEPLOYMENT_URL>`
+- **Live Demo:** [`<LIVE_DEPLOYMENT_URL>`](https://github-triage-seven.vercel.app/)
 - **Demo Video (2–5 min):** `<DEMO_VIDEO_URL>`
 
 ---
