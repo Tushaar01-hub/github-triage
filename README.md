@@ -165,11 +165,12 @@ Full records live in [DECISIONS.md](DECISIONS.md) (and phase walkthroughs in `do
 - **Issue text appears in Langfuse traces:** When `LANGFUSE_PUBLIC_KEY` and `LANGFUSE_SECRET_KEY` are set, AI SDK telemetry sends prompt and tool inputs/outputs (including fetched GitHub issue titles, bodies, and comments) to Langfuse; API keys/tokens are excluded and scrubbed by `mask`.
 - **No automated eval suite:** There are currently no automated unit tests or quality evals wired to `npm test`.
 - **No cross-session memory or persistence:** Triage runs are stateless; refreshing the browser clears the React state (`useReducer`).
+- **Triage Limit** Each run triages the 10 most recent open issues; there's no pagination, so large backlogs would need batching.
 
 ---
 
 ## How I Used AI Tools
-
-- 
-- 
-- 
+I used Antigravity to generate most of the code, working phase by phase. I decided the architecture and safety design (read-only LLM tools, human approval, validation), and reviewed each run's output. Three things I had to fix:
+- the generated code proposed labels that issues already had, so I had it skip them
+- draft replies claimed things like "we have confirmed the issue", so I limited replies to thanking, asking for info, or pointing to a duplicate, and added a code check for commitment phrases
+- the model never called the search tool, so it missed a duplicate pair, and I changed the design so code finds similar-text candidates and the model judges them.

@@ -10,6 +10,7 @@ import {
 import type { RunMetrics } from "../lib/metrics";
 import type { TriageResult } from "../lib/schemas";
 import { AgentTimeline, type TimelineToolEntry } from "./AgentTimeline";
+import { DemoSandboxPanel } from "./DemoSandboxPanel";
 import { ProposedActions, type ActionUiState } from "./ProposedActions";
 import { TriageResults } from "./TriageResults";
 
@@ -190,9 +191,8 @@ interface TriageDashboardProps {
 }
 
 export function TriageDashboard({ defaultRepo }: TriageDashboardProps) {
-  const [repoInput, setRepoInput] = useState(
-    defaultRepo || process.env.NEXT_PUBLIC_DEFAULT_REPO || "",
-  );
+  const sandboxRepo = defaultRepo || process.env.NEXT_PUBLIC_DEFAULT_REPO || "";
+  const [repoInput, setRepoInput] = useState(sandboxRepo);
   const [state, dispatch] = useReducer(dashboardReducer, INITIAL_STATE);
   const abortRef = useRef<AbortController | null>(null);
 
@@ -427,6 +427,12 @@ export function TriageDashboard({ defaultRepo }: TriageDashboardProps) {
           </div>
         </div>
       </form>
+
+      <DemoSandboxPanel
+        sandboxRepo={sandboxRepo}
+        disabled={isRunning}
+        onUseDemoRepo={(repo) => setRepoInput(repo)}
+      />
 
       <div className="space-y-5">
         {state.status === "idle" && (
